@@ -9,6 +9,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+import config
 import manage
 import proxy
 
@@ -44,6 +45,27 @@ def running(server):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+class MatchTests(unittest.TestCase):
+    def test_default_match_equals_previous_regex(self):
+        self.assertTrue(proxy.MAIN_MODEL.fullmatch('ccs-claude-zhipu--glm-5.3[1M]'))
+        self.assertIsNone(proxy.MAIN_MODEL.fullmatch('glm-5.3-flash'))
+
+    def test_multiple_bases_and_general_prefix(self):
+        pattern = proxy.build_match(['glm-5.3', 'gpt-6.1-sol'])
+        for model in ['glm-5.3', 'glm-5.3[1M]', 'ccs-claude-zhipu--glm-5.3',
+                      'ccs-claude-openai-2--gpt-6.1-sol[1M]', 'gpt-6.1-sol']:
+            self.assertTrue(pattern.fullmatch(model), model)
+        for model in ['glm-5.3-flash', 'other--glm-5.3', 'ccs-claude--glm-5.3', 'xglm-5.3']:
+            self.assertIsNone(pattern.fullmatch(model), model)
+
+    def test_transform_with_explicit_match(self):
+        v = FakeVision()
+        out, changed = proxy.transform(payload('gpt-6.1-sol'), v, proxy.build_match(['gpt-6.1-sol']))
+        self.assertTrue(changed)
+        p = payload('glm-5.3')
+        self.assertEqual(proxy.transform(p, v, proxy.build_match(['gpt-6.1-sol'])), (p, False))
 
 
 class TransformTests(unittest.TestCase):
@@ -237,6 +259,26 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.upstream.requests, [])
         conn.close()
 
+    def test_healthz_reports_configured_models(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=3)
+        conn.request('GET', '/healthz')
+        response = conn.getresponse()
+        body = json.loads(response.read())
+        self.assertEqual(body['status'], 'ok')
+        self.assertEqual(body['main'], 'glm-5.3')
+        self.assertEqual(body['text_models'], ['glm-5.3'])
+        self.assertEqual(body['vision'], 'glm-5.3-flash')
+        self.assertEqual(body['provider'], config.DEFAULTS['provider_id'])
+        conn.close()
+
+    def test_healthz_rejects_browser_origin(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=3)
+        conn.request('GET', '/healthz', headers={'Origin': 'https://evil.com'})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 403)
+        response.read()
+        conn.close()
+
     def test_invalid_json_and_oversize(self):
         conn, response = self.request('{')
         self.assertEqual(response.status, 400)
@@ -249,34 +291,66 @@ class HttpTests(unittest.TestCase):
 
 
 class ManageTests(unittest.TestCase):
+    def patched(self, d, settings_content, config_content=None, live_content=None):
+        state = Path(d) / 'state'
+        state.mkdir(exist_ok=True)
+        settings = Path(d) / 'settings.json'
+        settings.write_text(json.dumps(settings_content))
+        cfg = Path(d) / 'config.json'
+        if config_content is not None:
+            cfg.write_text(json.dumps(config_content))
+        live = Path(d) / 'live-state.json'
+        if live_content is not None:
+            live.write_text(json.dumps(live_content))
+        return state, settings, [patch.object(manage, 'STATE', state), patch.object(manage, 'SETTINGS', settings),
+                                 patch.object(manage, 'LIVE_STATE', live), patch.object(config, 'FILE', cfg),
+                                 patch.object(manage, 'owned_pid', return_value=123),
+                                 patch.object(manage, 'health', return_value=True)]
+
     def test_enable_and_rollback_preserve_unrelated_edits(self):
+        original = {'env': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:15721', 'SECRET': 'fake'}, 'model': 'old'}
         with tempfile.TemporaryDirectory() as d:
-            state = Path(d) / 'state'
-            state.mkdir()
-            settings = Path(d) / 'settings.json'
-            original = {'env': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:15721', 'SECRET': 'fake'}, 'model': 'old'}
-            settings.write_text(json.dumps(original))
-            with patch.object(manage, 'STATE', state), patch.object(manage, 'SETTINGS', settings), \
-                    patch.object(manage, 'owned_pid', return_value=123), patch.object(manage, 'health', return_value=True):
+            state, settings, patches = self.patched(d, original)
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
                 manage.enable()
                 current = json.loads(settings.read_text())
-                self.assertEqual(current['model'], manage.MODEL)
+                self.assertEqual(current['model'], 'glm-5.3[1M]')
                 self.assertEqual(current['env']['SECRET'], 'fake')
                 current['extra'] = 'later'
                 settings.write_text(json.dumps(current))
                 manage.rollback()
-                restored = json.loads(settings.read_text())
-                self.assertEqual(restored, {**original, 'extra': 'later'})
+                self.assertEqual(json.loads(settings.read_text()), {**original, 'extra': 'later'})
                 self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
 
-    def test_rollback_keeps_later_model_change(self):
+    def test_enable_uses_alias_and_configured_models(self):
+        live = {'apps': {'claude': {'stack': {'keys': {'zhipu': 'p1', 'openai': 'p2'}}}}}
+        base = {'env': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:15721'}, 'model': 'old'}
         with tempfile.TemporaryDirectory() as d:
-            state = Path(d) / 'state'
-            state.mkdir()
-            settings = Path(d) / 'settings.json'
-            settings.write_text(json.dumps({'env': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:15721'}, 'model': 'old'}))
-            with patch.object(manage, 'STATE', state), patch.object(manage, 'SETTINGS', settings), \
-                    patch.object(manage, 'owned_pid', return_value=123), patch.object(manage, 'health', return_value=True):
+            _, settings, patches = self.patched(
+                d, base, {'text_models': ['gpt-6.1-sol'], 'text_provider_id': 'p2', 'suffix_1m': True}, live)
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                manage.enable()
+                self.assertEqual(json.loads(settings.read_text())['model'], 'ccs-claude-openai--gpt-6.1-sol[1M]')
+        with tempfile.TemporaryDirectory() as d:
+            _, settings, patches = self.patched(
+                d, base, {'text_models': ['glm-5.3'], 'text_provider_id': 'p1', 'suffix_1m': False}, live)
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                manage.enable()
+                self.assertEqual(json.loads(settings.read_text())['model'], 'ccs-claude-zhipu--glm-5.3')
+
+    def test_rollback_keeps_later_model_change(self):
+        base = {'env': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:15721'}, 'model': 'old'}
+        with tempfile.TemporaryDirectory() as d:
+            state, settings, patches = self.patched(d, base)
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
                 manage.enable()
                 current = json.loads(settings.read_text())
                 current['model'] = 'user-changed'
@@ -284,6 +358,33 @@ class ManageTests(unittest.TestCase):
                 manage.rollback()
                 self.assertEqual(json.loads(settings.read_text())['model'], 'user-changed')
                 self.assertTrue((state / 'active.json').exists())
+
+    def test_rollback_tolerates_legacy_record_without_flags(self):
+        live = {'env': {'ANTHROPIC_BASE_URL': manage.URL}, 'model': manage.LEGACY_MODEL}
+        legacy_record = {'backup': '/private/legacy-backup.json', 'base': 'http://127.0.0.1:15721', 'model': None}
+        with tempfile.TemporaryDirectory() as d:
+            state, settings, patches = self.patched(d, live)
+            (Path(d) / 'state' / 'active.json').write_text(json.dumps(legacy_record))
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                manage.rollback()  # must not raise KeyError on missing *_present flags
+                restored = json.loads(settings.read_text())
+                self.assertNotIn('ANTHROPIC_BASE_URL', restored['env'])
+                self.assertNotIn('model', restored)
+
+    def test_invalid_alias_falls_back_to_bare_model(self):
+        live = {'apps': {'claude': {'stack': {'keys': {'my_alias': 'p1'}}}}}
+        base = {'env': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:15721'}}
+        with tempfile.TemporaryDirectory() as d:
+            _, settings, patches = self.patched(
+                d, base, {'text_models': ['glm-5.3'], 'text_provider_id': 'p1', 'suffix_1m': True}, live)
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                manage.enable()
+                # An alias the proxy regex cannot match must not be written into settings.
+                self.assertEqual(json.loads(settings.read_text())['model'], 'glm-5.3[1M]')
 
 
 if __name__ == '__main__':

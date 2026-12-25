@@ -5,7 +5,6 @@ import copy
 import hashlib
 import http.server
 import json
-import os
 import re
 import socket
 import sqlite3
@@ -16,11 +15,20 @@ import urllib.request
 from collections import OrderedDict
 from pathlib import Path
 
-DEFAULT_PROVIDER = os.environ.get('CLAUDE_VISION_PROVIDER_ID', '')
-MAIN_MODEL = re.compile(r'^(?:ccs-claude-zhipu--)?glm-5\.3(?:\[1M\])?$')
+import config
+
 HOP = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
        'te', 'trailer', 'transfer-encoding', 'upgrade', 'host', 'content-length'}
 MAX_BODY = 64 * 1024 * 1024
+
+
+def build_match(text_models):
+    # Match the bare base, any CC Switch ccs-claude-<alias>-- prefix, and the optional [1M] suffix.
+    bases = '|'.join(re.escape(x) for x in text_models)
+    return re.compile(r'^(?:ccs-claude-[a-z0-9]+(?:-[a-z0-9]+)*--)?(?:%s)(?:\[1M\])?$' % bases)
+
+
+MAIN_MODEL = build_match(config.DEFAULTS['text_models'])
 
 
 class VisionError(Exception):
@@ -38,9 +46,11 @@ def clean_headers(headers):
 
 
 class Vision:
-    def __init__(self, provider=DEFAULT_PROVIDER, db=None, model='glm-5.3-flash',
+    def __init__(self, provider=None, db=None, model=None,
                  timeout=120, entries=128, byte_limit=8 * 1024 * 1024):
-        self.provider, self.model, self.timeout = provider, model, timeout
+        self.provider = provider or config.DEFAULTS['provider_id']
+        self.model = model or config.DEFAULTS['vision_model']
+        self.timeout = timeout
         self.db = Path(db or Path.home() / '.cc-switch/cc-switch.db')
         self.entries, self.byte_limit = entries, byte_limit
         self.cache, self.cache_bytes = OrderedDict(), 0
@@ -135,8 +145,9 @@ def has_image(blocks):
         (x.get('type') == 'tool_result' and has_image(x.get('content')))) for x in blocks)
 
 
-def transform(payload, vision):
-    if not isinstance(payload, dict) or not MAIN_MODEL.fullmatch(str(payload.get('model', ''))):
+def transform(payload, vision, match=None):
+    pattern = match or MAIN_MODEL
+    if not isinstance(payload, dict) or not pattern.fullmatch(str(payload.get('model', ''))):
         return payload, False
     messages = payload.get('messages', [])
     if not isinstance(messages, list) or not any(
@@ -173,7 +184,7 @@ class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, upstream, vision, timeout=120):
+    def __init__(self, address, upstream, vision, match=None, text_models=None, timeout=120):
         parsed = urllib.parse.urlsplit(upstream)
         if parsed.scheme != 'http' or parsed.hostname not in ('127.0.0.1', 'localhost', '::1'):
             raise ValueError('Main upstream must be a loopback HTTP URL.')
@@ -182,6 +193,8 @@ class Server(http.server.ThreadingHTTPServer):
         if parsed.port == address[1]:
             raise ValueError('Proxy cannot forward to itself.')
         self.upstream, self.vision, self.timeout = upstream.rstrip('/'), vision, timeout
+        self.match = match or MAIN_MODEL
+        self.text_models = list(text_models or config.DEFAULTS['text_models'])
         self.opener = urllib.request.build_opener(NoRedirect)
         super().__init__(address, Handler)
 
@@ -208,7 +221,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == '/healthz':
-            body = b'{"status":"ok","main":"glm-5.3","vision":"glm-5.3-flash"}'
+            if self.headers.get('Origin'):
+                self.error(403, 'Browser-origin requests are not supported.')
+                return
+            info = {'status': 'ok',
+                    'main': self.server.text_models[0] if self.server.text_models else '',
+                    'text_models': self.server.text_models,
+                    'vision': self.server.vision.model,
+                    'provider': self.server.vision.provider}
+            body = json.dumps(info).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
@@ -251,7 +272,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except (ValueError, UnicodeDecodeError):
                     self.error(400, 'Invalid JSON request.')
                     return
-                payload, changed = transform(payload, self.server.vision)
+                payload, changed = transform(payload, self.server.vision, self.server.match)
                 if changed:
                     body = json.dumps(payload, ensure_ascii=False).encode()
             request = urllib.request.Request(self.server.upstream + self.path, data=body,
@@ -289,17 +310,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--port', type=int, default=15722)
-    parser.add_argument('--main-upstream', default='http://127.0.0.1:15721')
-    parser.add_argument('--provider-id', default=DEFAULT_PROVIDER)
-    parser.add_argument('--vision-model', default='glm-5.3-flash')
+    # Explicit CLI values win over config.json; both fall back to built-in defaults.
+    parser.add_argument('--port', type=int, default=None)
+    parser.add_argument('--main-upstream', default=None)
+    parser.add_argument('--provider-id', default=None)
+    parser.add_argument('--vision-model', default=None)
+    parser.add_argument('--text-model', action='append', default=None)
     parser.add_argument('--db', default=None)
     args = parser.parse_args()
-    if not args.provider_id:
-        parser.error('Set CLAUDE_VISION_PROVIDER_ID or pass --provider-id for your CC Switch Zhipu provider.')
-    vision = Vision(args.provider_id, args.db, args.vision_model)
-    server = Server(('127.0.0.1', args.port), args.main_upstream, vision)
-    print('Vision proxy listening on 127.0.0.1:%s' % args.port, flush=True)
+    stored = config.load()
+    text_models = args.text_model or stored['text_models']
+    vision = Vision(args.provider_id or stored['provider_id'],
+                    args.db or stored['db'],
+                    args.vision_model or stored['vision_model'])
+    port = args.port if args.port is not None else stored['port']
+    server = Server(('127.0.0.1', port),
+                    args.main_upstream or stored['main_upstream'], vision,
+                    match=build_match(text_models), text_models=text_models)
+    print('Vision proxy listening on 127.0.0.1:%s (text=%s vision=%s)' %
+          (server.server_address[1], ','.join(text_models), vision.model), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

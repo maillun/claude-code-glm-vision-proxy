@@ -13,3 +13,5 @@ active.json
 proxy.pid
 .venv/
 venv/
+*.app/
+*.icns

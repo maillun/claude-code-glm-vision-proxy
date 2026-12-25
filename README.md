@@ -1,112 +1,83 @@
-# Claude Code GLM Vision Proxy
+# Claude Code 图片预处理代理
 
-一个探索性本地工具：让 **GLM-5.3 继续作为 Claude Code 主模型**，遇到图片时先调用 **GLM-5.3-Flash** 转成文字，再通过 CC Switch 交给主模型处理。
-
-适合想直接粘贴截图，同时继续使用纯文本主模型进行分析、改代码和工具调度的场景。实现使用 Python 3.10+ 标准库，无第三方依赖。
+本地 C 车道小工具。功能边界：为指定文本主模型处理 Anthropic 图片块；其他模型透传。规模：单机 Claude Code，单请求上限 64 MiB，视觉结果内存缓存最多 128 条 / 8 MiB。验收：纯文本透传、图片先识别后交主模型、SSE / 工具消息结构保持、失败明确报错、配置可回滚。
 
 ```text
-Claude Code → 图片代理 15722 → CC Switch 15721 → GLM-5.3
-                    └─ 图片 → GLM-5.3-Flash → 解析文字
+Claude Code → 127.0.0.1:15722 → CC Switch 127.0.0.1:15721 → 文本主模型（默认 GLM-5.3）
+                   └─ 图片 → 智谱视觉模型（默认 GLM-5.3-Flash）→ 图片解析文字
 ```
 
-## 探索方法与实现说明
+只用 Python 3.10+ 标准库，不安装依赖。CC Switch 必须保持运行；它继续处理主模型请求的凭据、模型别名和供应商路由。默认匹配裸 `glm-5.3` 或 `ccs-claude-zhipu--glm-5.3`（可带 `[1M]`），由配置文件决定，可换成任意 `ccs-claude-<别名>--` 前缀的模型。不会强制转换未配置的供应商、不会剥掉 CC Switch 路由前缀。
 
-[阅读探索记录与技术方案](docs/EXPLORATION.md)：问题怎么拆解、为什么采用请求预处理、图片如何替换、缓存如何减少重复调用，以及方案的适用边界。
+## 模型选择面板
 
-## 前置条件
+```bash
+python3 manage.py ui
+```
 
-- 已安装 Python 3.10+、Claude Code 和 CC Switch。
-- CC Switch 的本地代理在 `http://127.0.0.1:15721` 运行，已经能够调用 GLM-5.3。
-- 智谱供应商配置存在于 `~/.cc-switch/cc-switch.db`，上游是 `https://open.bigmodel.cn/api/anthropic`。
-- 该账户能够调用 `glm-5.3-flash` 的图片输入。套餐额度与计费归属需自行确认。
+在 `http://127.0.0.1:15723` 打开本地面板（前台运行，Ctrl-C 停止；也可 `python3 panel.py --no-browser` 不自动开浏览器）。面板从 CC Switch 数据库只读列出 claude 端全部供应商和模型（含 `ANTHROPIC_DEFAULT_OPUS/SONNET/HAIKU/FABLE_MODEL` 槽位），可视化选择：
 
-当前内置的主模型别名为 `ccs-claude-zhipu--glm-5.3[1M]`。这是原验证环境的 CC Switch 路由别名，并非所有安装通用；启用前确认你的 CC Switch 能识别它。若别名不同，需要同步调整 `manage.py` 的 `MODEL` 与 `proxy.py` 的 `MAIN_MODEL`，不能只修改其中一个。
+- **文本主模型**：接收图片转写文字后继续推理的模型，任意供应商均可；
+- **视觉模型**：解析图片的模型，凭据限 baseUrl 为 `open.bigmodel.cn` 的官方智谱供应商，可手输列表外模型名（如 glm-4.6v）；
+- **开关**：是否同步把所选文本模型设为 Claude Code 默认模型（写入 `settings.json` 的 `model`，勾选时走 `enable` 同一套备份/回滚机制）；默认模型是否带 `[1M]` 后缀（非 glm 系模型选时会自动取消勾选，可手动改）。页面实时预览最终写入的 model 字符串。
 
-## 快速开始
+点「应用并重启代理」后：配置原子写入 `~/.claude-vision-proxy/config.json`（0600）→ 代理重启生效（在途请求会瞬断）→ 按开关执行 enable。面板只监听环回、拒绝异源 Origin 与非环回 Host（防 DNS rebinding 读状态）、响应不含任何凭据。
 
-下载本仓库，进入仓库根目录。先运行无需真实凭据的本地测试：
+注意事项：CC Switch 里供应商别名只允许小写字母数字与连字符；别名不合规则时默认模型回退写裸模型名（代理仍能匹配转换）。面板按钮请求期间防抖，且代理启停在进程内互斥；但 CLI 与面板是两个进程，请不要在面板「应用中」时同时跑 `manage.py start/stop/restart`。
+
+## 配置文件
+
+`~/.claude-vision-proxy/config.json` 是模型选择的唯一持久来源（面板即它的可视化编辑器）：`text_models`（基础模型名列表）、`text_provider_id`、`vision_model`、`provider_id`（视觉凭据供应商）、`suffix_1m`、`port`、`main_upstream`、`db`。文件缺失或损坏时逐字段回退内置默认，代理照常启动。命令行显式参数优先于配置文件，配置文件优先于内置默认。代理重启（`manage.py restart`）后配置生效；`/healthz` 返回实际生效的模型清单。
+
+## 桌面启动器
+
+`VisionProxy Launcher.app`（本目录内，桌面有别名）：双击即完成「启动代理（幂等）→ 后台拉起面板 → 打开面板页面」。Finder/Dock 启动的进程只有系统最小 PATH，启动器内部按绝对路径探测 Homebrew Python ≥3.10；若 Claude Code 当前未指向代理，仅弹通知提醒在面板中「应用并重启代理」，不代改配置。启动器日志在 `~/.claude-vision-proxy/launcher.log`，面板日志在 `panel.log`。重建（改图标/脚本后）：`python3 build_launcher.py`，会重新生成 app 并保留桌面别名。
+
+## 操作
+
+在此工具目录执行：
 
 ```bash
 python3 -m unittest -v
-```
-
-查看你的 CC Switch 智谱供应商编号。以下命令只打印供应商 ID 和名称，不读取或展示 API Key：
-
-```bash
-python3 - <<'PYCODE'
-import sqlite3
-from pathlib import Path
-path = Path.home() / '.cc-switch/cc-switch.db'
-with sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True) as conn:
-    for provider_id, name in conn.execute(
-        "SELECT id, name FROM providers WHERE app_type = ?", ('claude',)
-    ):
-        print(provider_id, name)
-PYCODE
-```
-
-选取使用官方智谱接口的那一项，替换下面的占位值：
-
-```bash
-export CLAUDE_VISION_PROVIDER_ID='YOUR_CC_SWITCH_ZHIPU_PROVIDER_ID'
 python3 manage.py start
 python3 manage.py status
 python3 manage.py enable
 ```
 
-`enable` 会先备份用户的 Claude Code 设置，再调整 `env.ANTHROPIC_BASE_URL` 和顶层 `model`。已有配置的其他字段保留。入口必须原本指向 CC Switch 15721；不要把它直接用于任意上游配置。
+`start` 仅启动后台进程；`enable` 才更改用户的 Claude Code `settings.json`：只改 `env.ANTHROPIC_BASE_URL` 和顶层 `model`，将默认模型设为 `ccs-claude-zhipu--glm-5.3[1M]`。其余字段保留。随后重新打开 Claude Code；已有会话显式 `/model` 覆盖、shell 环境变量等仍可能覆盖默认值，运行时应检查 `/model`。
 
-重新打开 Claude Code，执行 `/model` 核对主模型，然后发送一张图片。旧会话的模型选择、命令行参数或环境变量可能覆盖默认设置。
+状态 / PID / 私有日志 / 完整配置备份位于用户目录 `.claude-vision-proxy/`，目录权限 700、备份权限 600。日志不输出请求、图片或密钥。运行时从 CC Switch SQLite 只读获取指定官方智谱供应商凭据，不额外复制凭据配置。备份本身包含原有设置，因此也应保持私有。
 
-## 常用操作
+CC Switch 切换配置时可能把 Claude Code 地址或默认模型覆盖。`status` 同时检查进程、地址、模型；若被覆盖且仍指向 CC Switch 15721，可再次 `enable` 应用，并重新打开 Claude Code。新一次覆盖前状态会另行备份，旧备份保留。不自动修改 CC Switch 数据库，不写它的供应商设置。
+
+回滚：
 
 ```bash
-# 查看进程、入口及默认模型
-python3 manage.py status
-
-# CC Switch 重新应用配置后，恢复代理入口
-python3 manage.py enable
-
-# 恢复之前的入口和默认模型，然后停止代理
 python3 manage.py rollback
 python3 manage.py stop
 ```
 
-状态和私有备份保存在 `~/.claude-vision-proxy/`。备份含原配置，请勿上传。回滚按字段比较，保留用户后续修改；遇到冲突会提示，不强行覆盖。
+回滚逐字段比较：仅恢复仍等于代理所设值的字段（model 与启用时实际写入的值比较，记录在 `active.json` 的 `model_set`；旧版记录回退到 `ccs-claude-zhipu--glm-5.3[1M]`），保留用户随后做的其他修改；冲突时保留回滚记录并提示字段名。回滚后重新打开 Claude Code。`stop` 拒绝停止仍被当前 Claude 配置引用的代理；`restart` 无此守卫（面板应用配置需要），设置仍指向代理时会提示在途请求瞬断。
 
-**没有安装开机自启。** 电脑重启后，需要重新设置供应商 ID 环境变量并执行 `start`。请保留代码所在目录；管理脚本按当前脚本路径启动代理。
+后台进程不随系统重启自动启动。重启电脑后，打开 Claude Code 前执行 `start`；或者先回滚，恢复原来的 CC Switch 直连。
 
-前台运行与自定义参数：
+## 行为及限制
+
+- 用户图片及工具结果中的嵌套图片，结合它所在消息的文本交给 Flash；以图片内容和同一消息的问题缓存结果，历史图片不会因新一轮问题而重新收费。同一图以新问题再次提交会重新解析。缓存只在内存中，重启后清空；同时发来的相同图片可能重复调用一次。
+- 图片解析文字明确标记为参考资料。图片信息经文字转述存在细节损失；Flash 标注不确定内容，空输出、截断、HTTP 错误一律返回明确 502，不静默丢图、不把原图传入纯文本模型。
+- Flash 使用智谱官方 Anthropic 入口和指定凭据，关闭 thinking，仅生成图片解析；主模型的 thinking / tools / system 等保持原请求。
+- 视觉调用属于真实 API 请求，会消耗对应账户额度；接口实测成功不代表已经核实套餐计费。套餐额度归属仍以智谱账户说明为准。
+- 支持 Anthropic `/v1/messages` 与 `/v1/messages/count_tokens` 的图片转换；计数请求遇到图片也会调用视觉解析。其他路径透传。
+- SSE 流式转发保留事件内容，去除上游分块传输标头后直接流出；不缓冲整个回答。上游已开始响应后断开时，只关闭连接，不向 SSE 追加 JSON。
+- 只监听 IPv4 loopback，拒绝浏览器 Origin、压缩请求体和 chunked 请求体。Claude Code 常规 Content-Length JSON 请求适用；响应压缩保持原样。
+- 不作为公网服务或多用户服务使用；没有自动启动、自动重试、持久化视觉缓存、对 PDF 的额外解析。
+
+前台自定义运行（管理脚本只管理默认端口）：
 
 ```bash
-python3 proxy.py --provider-id YOUR_CC_SWITCH_ZHIPU_PROVIDER_ID   --port 15722 --main-upstream http://127.0.0.1:15721   --vision-model glm-5.3-flash
+python3 proxy.py --port 15722 --main-upstream http://127.0.0.1:15721 --vision-model glm-5.3-flash
 ```
 
-管理脚本只管理默认端口。自定义端口需要手动管理 Claude Code 的入口设置。
+`--text-model` 可重复传入覆盖文本模型匹配列表（优先于 config.json）。`--provider-id` 可指定 CC Switch 中另一个官方智谱供应商；视觉目标限制为 HTTPS `open.bigmodel.cn`。`--db` 可指定 SQLite 路径。主上游限制为本机 HTTP 地址，拒绝转发到自己。
 
-## 文件结构
-
-```text
-proxy.py             请求转换、视觉调用、缓存、HTTP/SSE 转发
-manage.py            进程管理、配置备份、启用和回滚
-test_proxy.py        本地单元及真实 HTTP 夹具测试
-docs/EXPLORATION.md  探索记录、设计逻辑及限制
-```
-
-## 费用与边界
-
-- 启动程序不消耗模型 token。纯文本只走主模型；图片额外调用 Flash，转写文字也会计入后续主模型上下文。
-- 缓存以图片和同条消息的问题为依据，最多 128 条 / 8 MiB。重启、逐出或首次并发可能导致再次识图，不保证每张图片只调用一次。
-- 支持目标模型的 Anthropic 图片块及嵌套工具结果图片；不额外处理 PDF。其他模型原样转发，不会自动得到图片兼容能力。
-- 首次识图会延迟主模型开始回答。多图串行处理，文字转述也可能丢失视觉细节。
-- 图片消息的 token 计数接口也会触发视觉解析；之后可复用缓存。
-- 仅用于可信本机环境，监听 IPv4 loopback，未实现多用户鉴权，不适合公网服务。
-- Claude Code 与 CC Switch 的版本、模型别名及智谱接口能力可能变化。现有验证不保证适用于所有安装。
-
-## 验证范围
-
-本地测试覆盖目标模型路由、原始文字请求、嵌套工具结果、缓存、失败保护、SSE 流式、401/429 错误透传、连接失败和配置回滚。
-
-原始本机实验中，真实截图经 Flash 转写后，GLM-5.3 正确回答并保持 SSE。GitHub 仓库版本移除了个人供应商编号，需要按你的配置填写。真实调用会消耗账户额度，不包含在默认测试中。
-
-本项目作为探索方法和原型保存，尚未声明开源许可证。
+验证记录只代表本机工具验证，不涉及 DMP 测试环境或业务部署。
