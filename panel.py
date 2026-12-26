@@ -176,6 +176,30 @@ def _apply_selection(body):
                                   'proxy': proxy_state(), 'target_model': manage.target_model()}
 
 
+def exit_service():
+    try:
+        return _exit_service()
+    except Exception as exc:
+        detail = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else type(exc).__name__
+        return 500, {'ok': False, 'error': '退出失败：%s' % detail}
+
+
+def _exit_service():
+    # Leave proxy mode only: restore Claude Code and stop the proxy. The panel stays open so the
+    # user can apply again. One lock across both steps so a concurrent apply cannot restart between.
+    with manage._LOCK:
+        messages = []
+        if claude_settings()['base'] == manage.URL:
+            messages += _run(manage.rollback)
+        try:
+            messages += _run(manage.stop)  # refuses while Claude Code still points at the proxy
+        except RuntimeError as exc:
+            return 500, {'ok': False, 'error': '退出未完成：Claude Code 仍指向代理，已保留代理和面板。',
+                         'messages': messages + [str(exc)], 'proxy': proxy_state(),
+                         'claude': claude_settings()}
+    return 200, {'ok': True, 'messages': messages, 'proxy': proxy_state(), 'claude': claude_settings()}
+
+
 PAGE = '''<!doctype html>
 <html lang="zh">
 <head>
@@ -213,6 +237,9 @@ label.opt { display: flex; align-items: center; gap: 8px; font-size: 13.5px; mar
 button { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 9px 22px;
          font-size: 14px; cursor: pointer; }
 button:disabled { background: #9ca3af; cursor: not-allowed; }
+button.secondary { background: #fff; color: #b91c1c; border: 1px solid #fca5a5; margin-left: 10px; }
+button.secondary:hover { background: #fef2f2; }
+button.secondary:disabled { background: #fff; color: #fca5a5; border-color: #fecaca; }
 #messages { margin-top: 10px; font-size: 12.5px; color: #374151; white-space: pre-line; }
 #messages .err { color: #b91c1c; }
 </style>
@@ -240,6 +267,8 @@ button:disabled { background: #9ca3af; cursor: not-allowed; }
   </section>
   <section>
     <button id="apply">应用并重启代理</button>
+    <button id="exit" class="secondary">退出</button>
+    <div class="hint" style="margin-top:8px">退出只退出图片解析能力：恢复 Claude Code 直连并停止代理，本面板保持打开；点「应用并重启代理」即可重新启用。</div>
     <div id="messages"></div>
   </section>
 </main>
@@ -307,12 +336,20 @@ function render() {
   document.getElementById('text-list').innerHTML = html || '<div class="hint">未发现任何供应商。</div>';
 
   let vh = '', visionNames = [];
+  // Several providers list the same model; one radio only: the configured provider, else the
+  // first provider listing the model. Otherwise the last rendered radio wins and apply sends it.
+  const exactVision = S.providers.some(p => p.vision_eligible && p.id === S.config.provider_id &&
+    p.models.some(m => m.name === S.config.vision_model));
+  let fallbackChecked = false;
   S.providers.filter(p => p.vision_eligible).forEach(p => {
     vh += '<div class="group"><div class="gname">' + esc(p.name) + '</div><div class="items">';
     p.models.forEach(m => {
       visionNames.push(m.name);
+      const checked = m.name === S.config.vision_model &&
+        (exactVision ? p.id === S.config.provider_id : !fallbackChecked);
+      if (checked) fallbackChecked = true;
       vh += '<label class="item"><input type="radio" name="vision" value="' + esc(m.name) + '" data-p="' +
-        esc(p.id) + '"' + (m.name === S.config.vision_model ? ' checked' : '') + '> ' + esc(m.name) +
+        esc(p.id) + '"' + (checked ? ' checked' : '') + '> ' + esc(m.name) +
         ' <span class="slot">' + esc(m.slot) + '</span></label>';
     });
     vh += '</div></div>';
@@ -373,6 +410,25 @@ document.getElementById('apply').onclick = async () => {
   }
 };
 
+document.getElementById('exit').onclick = async () => {
+  if (!confirm('退出会恢复 Claude Code 直连并停止图片解析代理，已打开的 Claude Code 需要重新打开。确定退出？')) return;
+  const btn = document.getElementById('exit'), box = document.getElementById('messages');
+  btn.disabled = true;  // same serialization as apply: exit must not race a restart
+  document.getElementById('apply').disabled = true;
+  box.textContent = '退出中…';
+  try {
+    const r = await fetch('/api/exit', {method: 'POST'});
+    const data = await r.json();
+    box.innerHTML = (r.ok && data.ok ? '' : '<span class="err">退出未完成。</span>') +
+      esc((data.messages || []).join('\\n') || data.error || '完成');
+  } catch (e) {
+    box.innerHTML = '<span class="err">请求失败：' + esc(String(e)) + '</span>';
+  } finally {
+    btn.disabled = false;
+    load();  // the panel stays open: refresh the status line and lists
+  }
+};
+
 load();
 </script>
 </body>
@@ -427,6 +483,10 @@ class PanelHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self.guard():
+            return
+        if self.path == '/api/exit':
+            code, result = exit_service()
+            self.json_reply(code, result)
             return
         if self.path != '/api/apply':
             self.json_reply(404, {'error': 'Not found.'})

@@ -1,6 +1,7 @@
 import contextlib
 import http.client
 import http.server
+import io
 import json
 import socket
 import tempfile
@@ -8,7 +9,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import config
 import manage
 import proxy
@@ -323,6 +324,22 @@ class ManageTests(unittest.TestCase):
                 manage.rollback()
                 self.assertEqual(json.loads(settings.read_text()), {**original, 'extra': 'later'})
                 self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+
+    def test_stop_refuses_while_referenced_then_stops(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, settings, patches = self.patched(d, {'env': {'ANTHROPIC_BASE_URL': manage.URL}, 'model': 'x'})
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                terminate = stack.enter_context(patch.object(manage, '_terminate', MagicMock()))
+                with self.assertRaises(RuntimeError):
+                    manage.stop()
+                terminate.assert_not_called()
+                settings.write_text(json.dumps({'env': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:15721'}}))
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    manage.stop()
+                terminate.assert_called_once_with(123)
+                self.assertIn('Proxy stopped.', out.getvalue())
 
     def test_enable_uses_alias_and_configured_models(self):
         live = {'apps': {'claude': {'stack': {'keys': {'zhipu': 'p1', 'openai': 'p2'}}}}}

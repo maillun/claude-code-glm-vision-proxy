@@ -120,6 +120,7 @@ class PanelHttpTests(unittest.TestCase):
         self.settings.write_text(json.dumps(
             {'env': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:15721'}, 'model': 'old'}))
         self.cfg = d / 'config.json'
+        self.real_enable = manage.enable  # captured before the mock below replaces it
         live = d / 'live-state.json'
         live.write_text(json.dumps({'apps': {'claude': {'stack': {'keys': {'zhipu': 'p1'}}}}}))
         state = d / 'state'
@@ -171,6 +172,8 @@ class PanelHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn('文本主模型'.encode(), data)
         self.assertIn(b'vision-custom', data)
+        self.assertIn(b'id="exit"', data)
+        self.assertIn(b'/api/exit', data)
 
     def test_foreign_origin_rejected_and_same_origin_allowed(self):
         status, _ = self.request('GET', '/api/state', headers={'Origin': 'https://evil.com'})
@@ -275,6 +278,79 @@ class PanelHttpTests(unittest.TestCase):
         self.assertTrue(json.loads(data)['ok'])
         self.enable_mock.assert_called_once()  # default True applied
         self.assertTrue(json.loads(self.cfg.read_text())['suffix_1m'])
+
+    def exit(self, headers=None):
+        return self.request('POST', '/api/exit', None, headers or {})
+
+    def test_exit_reverses_enable_and_keeps_panel(self):
+        self.owned.return_value = 4321
+        terminate = self.stack.enter_context(patch.object(manage, '_terminate', MagicMock()))
+        original = json.loads(self.settings.read_text())
+        self.enable_mock.side_effect = self.real_enable
+        with patch.object(manage, 'health', return_value=True):
+            status, _ = self.apply()
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(self.settings.read_text())['env']['ANTHROPIC_BASE_URL'], manage.URL)
+        status, data = self.exit()
+        self.assertEqual(status, 200)
+        payload = json.loads(data)
+        self.assertTrue(payload['ok'])
+        self.assertEqual(json.loads(self.settings.read_text()), original)
+        self.assertFalse((manage.STATE / 'active.json').exists())
+        terminate.assert_called_once_with(4321)
+        # Exit only leaves proxy mode: the panel keeps serving and reflects the direct endpoint.
+        status, data = self.request('GET', '/api/state')
+        self.assertEqual(status, 200)
+        current = json.loads(data)
+        self.assertFalse(current['proxy']['running'])
+        self.assertEqual(current['claude'], {'base': 'http://127.0.0.1:15721', 'model': 'old'})
+
+    def test_exit_without_rollback_record_keeps_proxy_and_panel(self):
+        # Claude Code points at the proxy but no enable record exists: stopping would strand it.
+        self.settings.write_text(json.dumps({'env': {'ANTHROPIC_BASE_URL': manage.URL}, 'model': 'x'}))
+        self.owned.return_value = 4321
+        terminate = self.stack.enter_context(patch.object(manage, '_terminate', MagicMock()))
+        before = self.settings.read_bytes()
+        status, data = self.exit()
+        self.assertEqual(status, 500)
+        payload = json.loads(data)
+        self.assertFalse(payload['ok'])
+        self.assertIn('退出未完成', payload['error'])
+        self.assertTrue(any('rollback' in m for m in payload['messages']))
+        self.assertEqual(self.settings.read_bytes(), before)
+        terminate.assert_not_called()
+        status, _ = self.request('GET', '/api/state')
+        self.assertEqual(status, 200)
+
+    def test_exit_with_nothing_to_undo_keeps_panel(self):
+        status, data = self.exit()
+        self.assertEqual(status, 200)
+        payload = json.loads(data)
+        self.assertTrue(payload['ok'])
+        self.assertEqual(payload['messages'], ['Proxy stopped.'])
+        status, _ = self.request('GET', '/api/state')
+        self.assertEqual(status, 200)
+
+    def test_exit_unexpected_exception_returns_json_500(self):
+        self.settings.write_text(json.dumps({'env': {'ANTHROPIC_BASE_URL': manage.URL}, 'model': 'x'}))
+        self.owned.return_value = 4321
+        terminate = self.stack.enter_context(patch.object(manage, '_terminate', MagicMock()))
+        broken = self.stack.enter_context(patch.object(manage, 'rollback', MagicMock()))
+        broken.side_effect = ValueError('Expecting value: line 1 column 1 (char 0)')
+        status, data = self.exit()
+        self.assertEqual(status, 500)
+        payload = json.loads(data)
+        self.assertFalse(payload['ok'])
+        self.assertIn('退出失败', payload['error'])
+        terminate.assert_not_called()
+        status, _ = self.request('GET', '/api/state')
+        self.assertEqual(status, 200)
+
+    def test_exit_rejects_foreign_origin(self):
+        status, _ = self.exit({'Origin': 'https://evil.com'})
+        self.assertEqual(status, 403)
+        status, _ = self.request('GET', '/api/state')
+        self.assertEqual(status, 200)
 
 
 if __name__ == '__main__':

@@ -139,6 +139,17 @@ def restart():
             raise
 
 
+def stop():
+    settings = json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {}
+    if settings.get('env', {}).get('ANTHROPIC_BASE_URL') == URL:
+        raise RuntimeError('Run rollback before stopping the proxy used by Claude Code.')
+    with _LOCK:
+        pid = owned_pid()
+        if pid:
+            _terminate(pid)
+    print('Proxy stopped.')
+
+
 def enable():
     if not owned_pid() or not health():
         raise RuntimeError('Start the proxy before enabling.')
@@ -224,14 +235,7 @@ def main():
             print('Config: text=%s vision=%s provider=%s' %
                   (','.join(stored['text_models']), stored['vision_model'], stored['provider_id'][:8]))
         elif args.command == 'stop':
-            settings = json.loads(SETTINGS.read_text()) if SETTINGS.exists() else {}
-            if settings.get('env', {}).get('ANTHROPIC_BASE_URL') == URL:
-                raise RuntimeError('Run rollback before stopping the proxy used by Claude Code.')
-            with _LOCK:
-                pid = owned_pid()
-                if pid:
-                    _terminate(pid)
-            print('Proxy stopped.')
+            stop()
         elif args.command == 'enable':
             enable()
         elif args.command == 'restart':
